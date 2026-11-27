@@ -14,7 +14,7 @@ import logging
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -161,6 +161,10 @@ class ColisPrivCoordinator(DataUpdateCoordinator[list[dict]]):
         self._client = client
         self.contents_store = ContentsStore(hass, entry.entry_id)
         self._known_codes: frozenset[str] = frozenset()
+        # id(published parcel) -> the code it was requested with: the contents
+        # store is keyed on the latter, and a response may carry another
+        # barcode or none at all.
+        self._parcel_codes: dict[int, str] = {}
         self.delivered: list[dict] = []
         # tracking_code -> last successful raw payload, so a transient fetch
         # failure or a not-found blip keeps the parcel visible instead of
@@ -210,6 +214,15 @@ class ColisPrivCoordinator(DataUpdateCoordinator[list[dict]]):
         if user_value is not None:
             parcel["contents"] = user_value
         return parcel
+
+    @callback
+    def async_reapply_contents(self) -> None:
+        """Re-read the contents store into the published parcels, without a poll."""
+        for parcel in [*(self.data or []), *self.delivered]:
+            code = self._parcel_codes.get(id(parcel), parcel.get("barcode") or "")
+            parcel["contents"] = None
+            self._apply_contents(parcel, code)
+        self.async_update_listeners()
 
     @property
     def delivered_codes(self) -> set[str]:
@@ -368,6 +381,7 @@ class ColisPrivCoordinator(DataUpdateCoordinator[list[dict]]):
             )
             for code, raw in raws_by_code.items()
         ]
+        self._parcel_codes = {id(parcel): code for code, parcel in entries}
         self._known_codes = frozenset(
             normalize_code(value)
             for value in (

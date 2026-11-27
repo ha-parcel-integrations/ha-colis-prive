@@ -23,7 +23,13 @@ from custom_components.colis_prive.const import (
 from custom_components.colis_prive.coordinator import ColisPrivCoordinator
 from custom_components.colis_prive.services import async_setup_services
 
-from .payloads import ACTIVE_CODE, DELIVERED_CODE, OTHER_CODE, active_sample
+from .payloads import (
+    ACTIVE_CODE,
+    DELIVERED_CODE,
+    OTHER_CODE,
+    active_sample,
+    delivered_sample,
+)
 
 GET = "custom_components.colis_prive.api.ColisPrivApiClient.async_get_parcel"
 UNTRACKED = "TEST00000999"
@@ -121,18 +127,39 @@ async def test_update_contents_works_for_a_code_that_is_not_tracked(hass):
     assert entry.options[CONF_PARCELS] == [{CONF_TRACKING_CODE: ACTIVE_CODE}]
 
 
-async def test_update_contents_refreshes_only_when_something_changed(hass):
-    await _hub(hass, codes=[ACTIVE_CODE])
+async def test_update_contents_updates_listeners_only_when_something_changed(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE])
+    coordinator = entry.runtime_data.coordinator
     data = {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Running shoes"}
-    with patch.object(
-        ColisPrivCoordinator, "async_request_refresh", AsyncMock()
-    ) as refresh:
+    with patch.object(coordinator, "async_update_listeners") as listeners:
         await _call(hass, "update_contents", data)
-        assert refresh.await_count == 1
+        assert listeners.call_count == 1
         await _call(hass, "update_contents", data)
-        assert refresh.await_count == 1
+        assert listeners.call_count == 1
         await _call(hass, "update_contents", {CONF_TRACKING_CODE: UNTRACKED})
-        assert refresh.await_count == 1
+        assert listeners.call_count == 1
+
+
+async def test_update_contents_never_polls_the_carrier(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE])
+    data = {CONF_TRACKING_CODE: ACTIVE_CODE}
+    with (
+        patch.object(
+            ColisPrivCoordinator, "async_request_refresh", AsyncMock()
+        ) as refresh,
+        patch(GET, new=AsyncMock()) as fetch,
+    ):
+        await hass.services.async_call(
+            DOMAIN, "update_contents", {**data, "contents": "Shoes"}, blocking=True
+        )
+        await hass.services.async_call(
+            DOMAIN, "update_contents", {**data, "contents": "Socks"}, blocking=True
+        )
+        await hass.services.async_call(DOMAIN, "update_contents", data, blocking=True)
+        await hass.async_block_till_done()
+    assert refresh.await_count == 0
+    assert fetch.await_count == 0
+    assert _contents(entry, ACTIVE_CODE) is None
 
 
 async def test_an_unchanged_value_writes_nothing(hass):
@@ -224,15 +251,48 @@ async def test_track_parcel_replaces_and_clears_contents_of_a_tracked_code(hass)
     assert entry.options[CONF_PARCELS] == [{CONF_TRACKING_CODE: ACTIVE_CODE}]
 
 
-async def test_track_parcel_unchanged_contents_requests_no_refresh(hass):
-    await _hub(hass, codes=[ACTIVE_CODE])
+async def test_track_parcel_updates_listeners_once_per_change(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE])
+    coordinator = entry.runtime_data.coordinator
     data = {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Running shoes"}
-    with patch.object(
-        ColisPrivCoordinator, "async_request_refresh", AsyncMock()
-    ) as refresh:
+    with patch.object(coordinator, "async_update_listeners") as listeners:
         await _call(hass, "track_parcel", data)
         await _call(hass, "track_parcel", data)
-    assert refresh.await_count == 1
+    assert listeners.call_count == 1
+
+
+async def test_track_parcel_contents_on_a_tracked_code_never_polls(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE])
+    with (
+        patch.object(
+            ColisPrivCoordinator, "async_request_refresh", AsyncMock()
+        ) as refresh,
+        patch(GET, new=AsyncMock()) as fetch,
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            "track_parcel",
+            {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Running shoes"},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+    assert refresh.await_count == 0
+    assert fetch.await_count == 0
+    assert _contents(entry, ACTIVE_CODE) == "Running shoes"
+
+
+async def test_track_parcel_tracking_a_new_code_still_refreshes(hass):
+    entry = await _hub(hass)
+    with patch(GET, new=AsyncMock(side_effect=_payload)) as fetch:
+        await hass.services.async_call(
+            DOMAIN,
+            "track_parcel",
+            {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Running shoes"},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+    assert fetch.await_count >= 1
+    assert _contents(entry, ACTIVE_CODE) == "Running shoes"
 
 
 async def test_track_parcel_with_contents_needs_a_loaded_hub(hass):
@@ -502,3 +562,102 @@ async def test_update_contents_stays_until_the_last_hub_unloads(hass):
 
     assert await hass.config_entries.async_unload(second.entry_id)
     assert not hass.services.has_service(DOMAIN, "update_contents")
+
+
+# ---------------------------------------------------------------------------
+# re-applying the store without a poll
+# ---------------------------------------------------------------------------
+
+
+async def test_reapply_keeps_a_barcode_less_parcel_and_a_following_poll(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE])
+    coordinator = entry.runtime_data.coordinator
+    nameless = dict(active_sample(ACTIVE_CODE))
+    del nameless["trackingNumber"]
+
+    with patch(GET, new=AsyncMock(return_value=nameless)):
+        await coordinator._async_update_data()
+        coordinator.data = await coordinator._async_update_data()
+        assert coordinator.data[0]["barcode"] is None
+        coordinator.contents_store.async_set(ACTIVE_CODE, "Running shoes")
+        coordinator.async_reapply_contents()
+        assert coordinator.data[0]["contents"] == "Running shoes"
+        assert (await coordinator._async_update_data())[0]["contents"] == (
+            "Running shoes"
+        )
+
+
+async def test_reapply_keeps_the_text_when_the_barcode_differs_from_the_code(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE])
+    coordinator = entry.runtime_data.coordinator
+    with patch(GET, new=AsyncMock(return_value=active_sample(DELIVERED_CODE))):
+        coordinator.data = await coordinator._async_update_data()
+    coordinator.contents_store.async_set(ACTIVE_CODE, "Running shoes")
+
+    coordinator.async_reapply_contents()
+
+    assert coordinator.data[0]["barcode"] == DELIVERED_CODE
+    assert coordinator.data[0]["contents"] == "Running shoes"
+    coordinator.contents_store.async_set(ACTIVE_CODE, None)
+    coordinator.async_reapply_contents()
+    assert coordinator.data[0]["contents"] is None
+
+
+async def test_reapply_reaches_delivered_parcels(hass):
+    entry = await _hub(hass, codes=[ACTIVE_CODE, DELIVERED_CODE])
+    coordinator = entry.runtime_data.coordinator
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            "delivered_filter_type": "parcels",
+            "delivered_filter_amount": 5,
+        },
+    )
+    with patch(
+        GET,
+        new=AsyncMock(
+            side_effect=lambda code, *_: (
+                delivered_sample(code)
+                if code == DELIVERED_CODE
+                else active_sample(code)
+            )
+        ),
+    ):
+        coordinator.data = await coordinator._async_update_data()
+    assert [p["barcode"] for p in coordinator.delivered] == [DELIVERED_CODE]
+    coordinator.contents_store.async_set(DELIVERED_CODE, "Winter socks")
+
+    coordinator.async_reapply_contents()
+
+    assert coordinator.delivered[0]["contents"] == "Winter socks"
+    assert coordinator.data[0]["contents"] is None
+
+
+async def test_every_hub_listing_the_code_is_updated_without_a_poll(hass):
+    first = await _hub(hass, "1000", [ACTIVE_CODE])
+    second = await _hub(hass, "2000", [ACTIVE_CODE])
+    third = await _hub(hass, "3000", [OTHER_CODE])
+    coordinators = [e.runtime_data.coordinator for e in (first, second, third)]
+    with (
+        patch.object(
+            ColisPrivCoordinator, "async_request_refresh", AsyncMock()
+        ) as refresh,
+        patch(GET, new=AsyncMock()) as fetch,
+        patch.object(coordinators[0], "async_update_listeners") as one,
+        patch.object(coordinators[1], "async_update_listeners") as two,
+        patch.object(coordinators[2], "async_update_listeners") as three,
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            "update_contents",
+            {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Running shoes"},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+
+    assert _contents(first, ACTIVE_CODE) == "Running shoes"
+    assert _contents(second, ACTIVE_CODE) == "Running shoes"
+    assert (one.call_count, two.call_count, three.call_count) == (1, 1, 0)
+    assert refresh.await_count == 0
+    assert fetch.await_count == 0
