@@ -85,9 +85,9 @@ PENDING_CAPABILITIES: frozenset[str] = frozenset({"pickup_point"})
 # postcode and missing postcode are indistinguishable), while a reply we
 # cannot read means the carrier changed its shape. ``lang`` only changes the
 # status sentences, so each language has its own keyword table.
-TRACKING_API_URL = "https://colisprive.com/moncolis/pages/detailColis.aspx"
+TRACKING_API_URL = "https://www.colisprive.com/moncolis/pages/detailColis.aspx"
 TRACKING_URL = (
-    "https://colisprive.com/moncolis/pages/detailColis.aspx"
+    "https://www.colisprive.com/moncolis/pages/detailColis.aspx"
     "?numColis={tracking_code}{postal_code}&lang={lang}"
 )
 
