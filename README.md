@@ -50,6 +50,7 @@ A custom Home Assistant integration that tracks your [Colis Privé](https://www.
   of the delivery address (France 5 digits, Belgium or Luxembourg 4 digits) —
   no account needed
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
 ### Marketplace (recommended)
@@ -65,6 +66,7 @@ Or click the button below to open it directly in the Marketplace:
 ### Manual
 
 Copy `custom_components/colis_prive` into your `config/custom_components/` folder and restart Home Assistant.
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
